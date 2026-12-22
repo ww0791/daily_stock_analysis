@@ -1,28 +1,58 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Check, SlidersHorizontal, X } from 'lucide-react';
+import {
+  BarChart3,
+  FileText,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
-import { analysisApi } from '../api/analysis';
+import { analysisApi, DuplicateTaskError } from '../api/analysis';
 import { historyApi } from '../api/history';
 import { agentApi, type SkillInfo } from '../api/agent';
 import { systemConfigApi } from '../api/systemConfig';
 import { ApiErrorAlert, Button, Drawer, EmptyState, InlineAlert } from '../components/common';
 import { DashboardStateBlock } from '../components/dashboard';
 import { StockAutocomplete } from '../components/StockAutocomplete';
-import { StockHistoryTrendDrawer, StockBar } from '../components/history';
+import { StockHistoryTrendDrawer } from '../components/history';
 import { ReportMarkdownDrawer } from '../components/report/ReportMarkdownDrawer';
 import { MarketReviewReportView } from '../components/report/MarketReviewReportView';
+import { MarketReviewRegionSelector } from '../components/market-review/MarketReviewRegionSelector';
 import { ReportSummary } from '../components/report/ReportSummary';
+import { StrategyPickerMenu } from '../components/strategy';
 import { RunFlowPanel } from '../components/run-flow';
 import { TaskPanel } from '../components/tasks';
+import {
+  HomeStockWorkspace,
+  type HomeWatchlistRow,
+  type HomeWorkspaceTab,
+  type WatchlistAnalyzeMode,
+} from '../components/watchlist/HomeStockWorkspace';
+import { isWatchlistRowPendingAnalysis } from '../components/watchlist/watchlistRowState';
 import { useDashboardLifecycle, useHomeDashboardState } from '../hooks';
+import { localizeStockPoolDuplicateError, localizeStockPoolInputError } from '../stores/stockPoolStore';
 import { useWatchlist } from '../hooks/useWatchlist';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
+import { localizeSkill } from '../locales/strategyText';
 import type { SetupStatusResponse } from '../types/systemConfig';
+import { localizeSetupStatus } from '../utils/systemConfigI18n';
+import { getSampleAnalysisReport } from '../data/sampleReport';
 import { normalizeReportLanguage } from '../utils/reportLanguage';
-import type { MarketReviewPayload, StockBarItem, TaskInfo } from '../types/analysis';
+import { localizeMarketReviewStageMessage } from '../utils/marketReviewStageMessage';
+import type {
+  AnalyzeAsyncResponse,
+  HistoryItem,
+  MarketReviewPayload,
+  MarketReviewRegion,
+  StockBarItem,
+  TaskInfo,
+} from '../types/analysis';
 import type { RunFlowSnapshotSource } from '../types/runFlow';
+import { getTodayInShanghai, shiftDateKey } from '../utils/format';
+import { useStockIndex } from '../hooks/useStockIndex';
+import { resolveRegisteredIndexCanonical, toAssetAwareCodeKey, type AssetAwareAssetType } from '../utils/stockCode';
 
 type MarketReviewNotice = {
   variant: 'success' | 'warning' | 'danger';
@@ -39,34 +69,297 @@ type StockAnalysisNavigationState = {
   stockName?: string;
   autoAnalyze?: boolean;
   selectionSource?: string;
+  skills?: string[];
 };
 
 const DUPLICATE_BANNER_AUTO_DISMISS_MS = 5000;
+const BATCH_ANALYSIS_CHUNK_SIZE = 50;
+const TODAY_ANALYSIS_PAGE_SIZE = 100;
+const WATCHLIST_HISTORY_LOOKUP_CONCURRENCY = 4;
+const TASK_PANEL_COLLAPSED_STORAGE_KEY = 'dsa.home.taskPanelCollapsed';
+const SERVER_LOCAL_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+const FALLBACK_EXCHANGE_QUALIFIED_CODE_RE = /^(?:(?:sh|sz|csi)\.?\d{5,6}|\d{5,6}\.(?:sh|ss|sz|csi))$/i;
+const FALLBACK_INDEX_ONLY_CODE_RE = /^(?:(?:sh\.?000\d{3}|000\d{3}\.(?:sh|ss))|(?:sz\.?(?:399|980)\d{3}|(?:399|980)\d{3}\.sz)|(?:csi\.?\d{6}|\d{6}\.csi))$/i;
+
+type BatchAnalyzeStatus = {
+  variant: 'success' | 'warning' | 'danger';
+  message: string;
+} | null;
+
+type WatchlistHistoryLookupState = {
+  signature: string;
+  settledKeys: Set<string>;
+  failedKeys: Set<string>;
+};
+
+type WatchlistHistoryLookupResult = {
+  code: string;
+  item: HistoryItem | null;
+  failed: boolean;
+};
+
+async function lookupWatchlistHistory(
+  codes: string[],
+  isCanceled: () => boolean,
+  signal: AbortSignal,
+): Promise<WatchlistHistoryLookupResult[]> {
+  const results: Array<WatchlistHistoryLookupResult | undefined> = new Array(codes.length);
+  let nextIndex = 0;
+
+  const runWorker = async () => {
+    while (!isCanceled()) {
+      const index = nextIndex;
+      if (index >= codes.length) {
+        return;
+      }
+      nextIndex += 1;
+      const code = codes[index];
+      try {
+        const response = await historyApi.getList(
+          { stockCode: code, limit: 1 },
+          { signal },
+        );
+        results[index] = { code, item: response.items[0] ?? null, failed: false };
+      } catch {
+        results[index] = { code, item: null, failed: true };
+      }
+    }
+  };
+
+  const workerCount = Math.min(WATCHLIST_HISTORY_LOOKUP_CONCURRENCY, codes.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results.filter((entry): entry is WatchlistHistoryLookupResult => entry !== undefined);
+}
+
+function getShanghaiDateKey(value?: string | null): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  const normalized = SERVER_LOCAL_DATE_TIME_PATTERN.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}+08:00`
+    : trimmed;
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(date);
+}
+
+function getShanghaiTimeValue(value?: string | null): number {
+  if (!value) return 0;
+  const trimmed = value.trim();
+  const normalized = SERVER_LOCAL_DATE_TIME_PATTERN.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}+08:00`
+    : trimmed;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+}
+
+function getStockCodeKey(code?: string | null, assetType?: AssetAwareAssetType | null): string {
+  // Direct delegation: `toAssetAwareCodeKey` already treats unknown/stock codes
+  // with the existing stock normalization, so no extra branching is needed.
+  return toAssetAwareCodeKey(code, assetType);
+}
+
+function chunkStockCodes(codes: string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let index = 0; index < codes.length; index += BATCH_ANALYSIS_CHUNK_SIZE) {
+    chunks.push(codes.slice(index, index + BATCH_ANALYSIS_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
+function readTaskPanelCollapsedPreference(): boolean | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    const rawValue = window.sessionStorage.getItem(TASK_PANEL_COLLAPSED_STORAGE_KEY);
+    if (rawValue === 'true') return true;
+    if (rawValue === 'false') return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTaskPanelCollapsedPreference(collapsed: boolean): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(TASK_PANEL_COLLAPSED_STORAGE_KEY, String(collapsed));
+  } catch {
+    // Session storage is best-effort; keep the in-memory toggle state working.
+  }
+}
+
+function countBatchAccepted(result: AnalyzeAsyncResponse): { accepted: number; duplicates: number; rejected: number } {
+  if ('accepted' in result) {
+    return {
+      accepted: result.accepted.length,
+      duplicates: result.duplicates.length,
+      rejected: result.rejected?.length ?? 0,
+    };
+  }
+  return { accepted: 1, duplicates: 0, rejected: 0 };
+}
+
+function toStockBarItemFromHistoryItem(item: HistoryItem): StockBarItem {
+  return {
+    id: item.id,
+    stockCode: item.stockCode,
+    stockName: item.stockName,
+    reportType: item.reportType,
+    sentimentScore: item.sentimentScore,
+    operationAdvice: item.operationAdvice,
+    action: item.action ?? null,
+    actionLabel: item.actionLabel ?? null,
+    analysisCount: 0,
+    lastAnalysisTime: item.createdAt,
+    modelUsed: item.modelUsed,
+    marketPhaseSummary: item.marketPhaseSummary ?? null,
+    assetType: item.assetType,
+  };
+}
+
+async function getTodayAnalysisItems(dateKey: string): Promise<StockBarItem[]> {
+  const items: StockBarItem[] = [];
+  let loadedRecordCount = 0;
+  let page = 1;
+
+  while (true) {
+    const response = await historyApi.getList({
+      // History dates are filtered in the server's local timezone. Query the
+      // adjacent dates too, then apply the exact Shanghai-day filter below.
+      startDate: shiftDateKey(dateKey, -1),
+      endDate: shiftDateKey(dateKey, 1),
+      page,
+      limit: TODAY_ANALYSIS_PAGE_SIZE,
+    });
+
+    loadedRecordCount += response.items.length;
+    for (const item of response.items) {
+      if (item.stockCode === 'MARKET' || item.reportType === 'market_review') {
+        continue;
+      }
+      items.push(toStockBarItemFromHistoryItem(item));
+    }
+
+    if (
+      response.items.length === 0
+      || response.items.length < TODAY_ANALYSIS_PAGE_SIZE
+      || loadedRecordCount >= response.total
+    ) {
+      break;
+    }
+
+    page += 1;
+  }
+
+  return items;
+}
 
 const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
+  const uiLanguageRef = useRef(uiLanguage);
+  const translateRef = useRef(t);
+  // Keep asynchronous market-review callbacks aligned with the latest render.
+  // Updating during render avoids a language-switch race before an effect runs.
+  uiLanguageRef.current = uiLanguage;
+  translateRef.current = t;
+  const {
+    index: stockIndexItems,
+    fallback: isStockIndexFallback,
+    loaded: isStockIndexLoaded,
+  } = useStockIndex();
+  // Registry is "ready" once loaded — or once an explicit fallback happened
+  // (load failure), which keeps the existing fail-open stock semantics.
+  const isStockIndexReady = isStockIndexLoaded || isStockIndexFallback;
+
+  // Raw watchlist strings use the index registry, then fall back to stock
+  // normalization. Backend-tagged items already carry an explicit asset type.
+  const getWatchlistCodeIdentity = useCallback(
+    (code: string | null | undefined): { key: string; assetType: AssetAwareAssetType } => {
+      const trimmed = (code ?? '').trim();
+      if (!trimmed) {
+        return { key: '', assetType: 'stock' };
+      }
+      const indexCanonical = resolveRegisteredIndexCanonical(stockIndexItems, trimmed);
+      if (indexCanonical) {
+        return { key: indexCanonical, assetType: 'index' };
+      }
+      return { key: getStockCodeKey(trimmed, 'stock'), assetType: 'stock' };
+    },
+    [stockIndexItems],
+  );
+
+  const getWatchlistCodeKey = useCallback(
+    (code: string | null | undefined): string => getWatchlistCodeIdentity(code).key,
+    [getWatchlistCodeIdentity],
+  );
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [samplePreviewOpen, setSamplePreviewOpen] = useState(false);
+  // issue #1661（OR-COR-278fd558）：手机上点行会关闭并卸载历史抽屉，日期必须
+  // 寄存在本组件（不随抽屉卸载），重开抽屉才能回到所选日期。
+  // issue #2789：空串 = 默认不按日期筛选（全量历史倒序），日期变为可选过滤器。
+  const [dailyHistoryDate, setDailyHistoryDate] = useState('');
+  // 同理：各日期的滚动位置也寄存在这里，重开抽屉才能回到原位置（而非顶部）。
+  const dailyHistoryScrollMemory = useRef<Record<string, number>>({});
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
   const [marketReviewReport, setMarketReviewReport] = useState<string | null>(null);
   const [marketReviewPayload, setMarketReviewPayload] = useState<MarketReviewPayload | null>(null);
+  const [marketReviewRegionOverride, setMarketReviewRegionOverride] = useState<MarketReviewRegion[] | undefined>();
   const [analysisSkills, setAnalysisSkills] = useState<SkillInfo[]>([]);
   const [selectedStrategyId, setSelectedStrategyId] = useState('');
   const [strategyMenuOpen, setStrategyMenuOpen] = useState(false);
   const [runFlowDrawer, setRunFlowDrawer] = useState<RunFlowDrawerState>({ open: false });
   const [duplicateBannerVisible, setDuplicateBannerVisible] = useState(false);
+  const [sidebarWorkspaceTab, setSidebarWorkspaceTab] = useState<HomeWorkspaceTab>('history');
+  const [isTaskPanelCollapsed, setIsTaskPanelCollapsed] = useState<boolean>(() => (
+    readTaskPanelCollapsedPreference() ?? false
+  ));
+  const [isBatchAnalyzingWatchlist, setIsBatchAnalyzingWatchlist] = useState(false);
+  const [batchAnalyzeStatus, setBatchAnalyzeStatus] = useState<BatchAnalyzeStatus>(null);
+  const [watchlistHistoryItemsByCode, setWatchlistHistoryItemsByCode] = useState<Map<string, StockBarItem>>(new Map());
+  const [watchlistHistoryLookupState, setWatchlistHistoryLookupState] = useState<WatchlistHistoryLookupState>({
+    signature: '',
+    settledKeys: new Set(),
+    failedKeys: new Set(),
+  });
+  const [watchlistHistoryRetryVersion, setWatchlistHistoryRetryVersion] = useState(0);
+  const [todayHistoryItems, setTodayHistoryItems] = useState<StockBarItem[]>([]);
+  const [isLoadingTodayAnalysisItems, setIsLoadingTodayAnalysisItems] = useState(false);
+  const [todayAnalysisLoadFailed, setTodayAnalysisLoadFailed] = useState(false);
+  const [todayAnalysisRefreshVersion, setTodayAnalysisRefreshVersion] = useState(0);
+  const [isHistoryInitialLoadSettled, setIsHistoryInitialLoadSettled] = useState(false);
+  const [isStockBarInitialLoadSettled, setIsStockBarInitialLoadSettled] = useState(false);
+  const [pendingDeepLink, setPendingDeepLink] = useState<{ code: string; token: number } | null>(null);
+  const [completedTaskRefreshPendingCounts, setCompletedTaskRefreshPendingCounts] = useState<Map<string, number>>(
+    new Map(),
+  );
+  const [strategyInitialFocus, setStrategyInitialFocus] = useState<'selected' | 'first' | 'last' | null>(null);
   const duplicateBannerTimer = useRef<number | null>(null);
   const marketReviewPollTimer = useRef<number | null>(null);
+  const marketReviewPollSessionRef = useRef(0);
+  const marketReviewPollSeqRef = useRef(0);
+  const marketReviewAppliedSeqRef = useRef(0);
+  const marketReviewMaxProgressRef = useRef<number | null>(null);
+  const historyLoadStartedRef = useRef(false);
+  const stockBarLoadStartedRef = useRef(false);
+  const lastHandledNavigationKeyRef = useRef<string | null>(null);
+  const deepLinkRequestSeqRef = useRef(0);
+  const selectedReportIdRef = useRef<number | undefined>(undefined);
+  const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
   const strategyMenuRef = useRef<HTMLDivElement | null>(null);
   const strategyButtonRef = useRef<HTMLButtonElement | null>(null);
-  const strategyItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const strategyInitialFocusIndexRef = useRef<number | null>(null);
 
   const stopMarketReviewPolling = useCallback(() => {
+    marketReviewPollSessionRef.current += 1;
+    marketReviewMaxProgressRef.current = null;
     if (marketReviewPollTimer.current !== null) {
       window.clearInterval(marketReviewPollTimer.current);
       marketReviewPollTimer.current = null;
@@ -93,9 +386,15 @@ const HomePage: React.FC = () => {
   const {
     query,
     inputError,
+    inputErrorResolver,
+    inputErrorResolvedValue,
     duplicateError,
+    duplicateErrorResolver,
+    duplicateErrorResolvedValue,
     error,
     isAnalyzing,
+    historyItems,
+    isLoadingHistory,
     selectedReport,
     isLoadingReport,
     isHistoryTrendOpen,
@@ -117,6 +416,7 @@ const HomePage: React.FC = () => {
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
     selectHistoryItem,
+    cancelPendingReportSelection,
     submitAnalysis,
     notify,
     setNotify,
@@ -133,9 +433,31 @@ const HomePage: React.FC = () => {
     loadMoreStockHistory,
     stockBarItems,
     isLoadingStockBar,
+    stockBarRefreshFailed,
     loadStockBar,
     refreshStockBar,
   } = useHomeDashboardState();
+  selectedReportIdRef.current = selectedReport?.meta.id;
+
+  const cancelPendingDeepLink = useCallback(() => {
+    deepLinkRequestSeqRef.current += 1;
+    setPendingDeepLink(null);
+  }, []);
+
+  const localizedInputError = useMemo(
+    () => localizeStockPoolInputError(
+      { inputError, inputErrorResolver, inputErrorResolvedValue },
+      uiLanguage,
+    ),
+    [inputError, inputErrorResolver, inputErrorResolvedValue, uiLanguage],
+  );
+  const localizedDuplicateError = useMemo(
+    () => localizeStockPoolDuplicateError(
+      { duplicateError, duplicateErrorResolver, duplicateErrorResolvedValue },
+      uiLanguage,
+    ),
+    [duplicateError, duplicateErrorResolver, duplicateErrorResolvedValue, uiLanguage],
+  );
 
   const clearDuplicateBannerTimer = useCallback(() => {
     if (duplicateBannerTimer.current !== null) {
@@ -165,6 +487,22 @@ const HomePage: React.FC = () => {
 
     return clearDuplicateBannerTimer;
   }, [clearDuplicateBannerTimer, duplicateError]);
+
+  useEffect(() => {
+    if (taskPanelPreferenceSettledRef.current || activeTasks.length === 0) {
+      return;
+    }
+    const nextCollapsed = activeTasks.length > 1;
+    setIsTaskPanelCollapsed(nextCollapsed);
+    writeTaskPanelCollapsedPreference(nextCollapsed);
+    taskPanelPreferenceSettledRef.current = true;
+  }, [activeTasks.length]);
+
+  const handleTaskPanelCollapsedChange = useCallback((collapsed: boolean) => {
+    setIsTaskPanelCollapsed(collapsed);
+    taskPanelPreferenceSettledRef.current = true;
+    writeTaskPanelCollapsedPreference(collapsed);
+  }, []);
 
   useEffect(() => {
     document.title = t('home.pageTitle');
@@ -219,6 +557,7 @@ const HomePage: React.FC = () => {
         return;
       }
       setStrategyMenuOpen(false);
+      setStrategyInitialFocus(null);
     };
 
     document.addEventListener('mousedown', handlePointerDown);
@@ -243,9 +582,13 @@ const HomePage: React.FC = () => {
     closeHistoryTrend();
   }, [closeHistoryTrend, isHistoryTrendOpen, isHistoryTrendUnavailable]);
 
+  const localizedAnalysisSkills = useMemo(
+    () => analysisSkills.map((skill) => localizeSkill(skill, uiLanguage)),
+    [analysisSkills, uiLanguage],
+  );
   const selectedStrategy = useMemo(
-    () => analysisSkills.find((skill) => skill.id === selectedStrategyId),
-    [analysisSkills, selectedStrategyId],
+    () => localizedAnalysisSkills.find((skill) => skill.id === selectedStrategyId),
+    [localizedAnalysisSkills, selectedStrategyId],
   );
   const selectedAnalysisSkills = useMemo(
     () => (selectedStrategyId ? [selectedStrategyId] : undefined),
@@ -254,16 +597,18 @@ const HomePage: React.FC = () => {
   const strategyOptions = useMemo(
     () => [
       { id: '', name: t('home.defaultStrategyName'), description: t('home.defaultStrategyDescription') },
-      ...analysisSkills.map((skill) => ({
+      ...localizedAnalysisSkills.map((skill) => ({
         id: skill.id,
         name: skill.name,
         description: skill.description,
+        category: skill.category,
       })),
     ],
-    [analysisSkills, t],
+    [localizedAnalysisSkills, t],
   );
   const closeStrategyMenu = useCallback((restoreFocus = false) => {
     setStrategyMenuOpen(false);
+    setStrategyInitialFocus(null);
     if (restoreFocus) {
       strategyButtonRef.current?.focus();
     }
@@ -271,91 +616,86 @@ const HomePage: React.FC = () => {
   const selectStrategy = useCallback((strategyId: string) => {
     setSelectedStrategyId(strategyId);
     setStrategyMenuOpen(false);
+    setStrategyInitialFocus(null);
   }, []);
-  const focusStrategyItem = useCallback((index: number) => {
-    const itemCount = strategyOptions.length;
-    if (itemCount === 0) {
-      return;
-    }
-    const nextIndex = (index + itemCount) % itemCount;
-    strategyItemRefs.current[nextIndex]?.focus();
-  }, [strategyOptions.length]);
-  const getSelectedStrategyIndex = useCallback(() => {
-    const selectedIndex = strategyOptions.findIndex((option) => option.id === selectedStrategyId);
-    return selectedIndex >= 0 ? selectedIndex : 0;
-  }, [selectedStrategyId, strategyOptions]);
-  useEffect(() => {
-    strategyItemRefs.current = strategyItemRefs.current.slice(0, strategyOptions.length);
-  }, [strategyOptions.length]);
-  useEffect(() => {
-    if (!strategyMenuOpen) {
-      return undefined;
-    }
-
-    const targetIndex = strategyInitialFocusIndexRef.current ?? getSelectedStrategyIndex();
-    strategyInitialFocusIndexRef.current = null;
-    const timeout = window.setTimeout(() => focusStrategyItem(targetIndex), 0);
-    return () => window.clearTimeout(timeout);
-  }, [focusStrategyItem, getSelectedStrategyIndex, strategyMenuOpen]);
+  const handleStrategyButtonClick = useCallback(() => {
+    setStrategyMenuOpen((open) => {
+      const next = !open;
+      setStrategyInitialFocus(next ? 'selected' : null);
+      return next;
+    });
+  }, []);
   const handleStrategyButtonKeyDown = useCallback((event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') {
       return;
     }
 
     event.preventDefault();
-    const targetIndex = event.key === 'ArrowUp' ? strategyOptions.length - 1 : 0;
     if (strategyMenuOpen) {
-      focusStrategyItem(targetIndex);
+      const items = strategyMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+      if (items && items.length > 0) {
+        const target = event.key === 'ArrowUp' ? items[items.length - 1] : items[0];
+        target?.focus();
+      }
       return;
     }
-    strategyInitialFocusIndexRef.current = targetIndex;
+    setStrategyInitialFocus(event.key === 'ArrowUp' ? 'last' : 'first');
     setStrategyMenuOpen(true);
-  }, [focusStrategyItem, strategyMenuOpen, strategyOptions.length]);
-  const handleStrategyMenuKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    const itemCount = strategyOptions.length;
-    if (itemCount === 0) {
-      return;
-    }
-
-    const currentIndex = strategyItemRefs.current.findIndex((item) => item === document.activeElement);
-    switch (event.key) {
-      case 'Escape':
-        event.preventDefault();
-        closeStrategyMenu(true);
-        break;
-      case 'ArrowDown':
-        event.preventDefault();
-        focusStrategyItem(currentIndex >= 0 ? currentIndex + 1 : 0);
-        break;
-      case 'ArrowUp':
-        event.preventDefault();
-        focusStrategyItem(currentIndex >= 0 ? currentIndex - 1 : itemCount - 1);
-        break;
-      case 'Home':
-        event.preventDefault();
-        focusStrategyItem(0);
-        break;
-      case 'End':
-        event.preventDefault();
-        focusStrategyItem(itemCount - 1);
-        break;
-      case 'Tab':
-        setStrategyMenuOpen(false);
-        break;
-      default:
-        break;
-    }
-  }, [closeStrategyMenu, focusStrategyItem, strategyOptions.length]);
+  }, [strategyMenuOpen]);
   const setupNeedsAction = setupStatus ? !setupStatus.isComplete : false;
+  const sampleReport = useMemo(() => getSampleAnalysisReport(uiLanguage), [uiLanguage]);
+  const showSamplePreview = samplePreviewOpen && !selectedReport && !marketReviewReport;
   const setupMissingLabels = useMemo(() => {
     if (!setupStatus) {
       return '';
     }
-    const requiredNeedsAction = setupStatus.checks
+    const requiredNeedsAction = localizeSetupStatus(setupStatus, uiLanguage)!.checks
       .filter((check) => check.required && check.status === 'needs_action')
       .map((check) => check.title);
     return requiredNeedsAction.slice(0, 3).join(uiLanguage === 'en' ? ', ' : '、');
   }, [setupStatus, uiLanguage]);
+
+  const handleCompletedTaskDataRefreshStarted = useCallback((task: TaskInfo) => {
+    if (task.reportType === 'market_review') {
+      return;
+    }
+    const key = getStockCodeKey(task.stockCode, task.assetType);
+    if (!key) {
+      return;
+    }
+    setCompletedTaskRefreshPendingCounts((current) => {
+      const next = new Map(current);
+      next.set(key, (next.get(key) ?? 0) + 1);
+      return next;
+    });
+  }, []);
+
+  const handleCompletedTaskDataRefreshed = useCallback((task: TaskInfo) => {
+    if (task.reportType === 'market_review') {
+      return;
+    }
+    const key = getStockCodeKey(task.stockCode, task.assetType);
+    if (key) {
+      setCompletedTaskRefreshPendingCounts((current) => {
+        const pendingCount = current.get(key) ?? 0;
+        if (pendingCount === 0) {
+          return current;
+        }
+        const next = new Map(current);
+        if (pendingCount === 1) {
+          next.delete(key);
+        } else {
+          next.set(key, pendingCount - 1);
+        }
+        return next;
+      });
+    }
+    setTodayAnalysisRefreshVersion((version) => version + 1);
+  }, []);
+
+  const handleDashboardDataRefresh = useCallback(() => {
+    setTodayAnalysisRefreshVersion((version) => version + 1);
+  }, []);
 
   useDashboardLifecycle({
     loadInitialHistory,
@@ -370,9 +710,150 @@ const HomePage: React.FC = () => {
     syncTaskFailed,
     refreshActiveTasks,
     removeTask,
+    onDashboardDataRefresh: handleDashboardDataRefresh,
+    onCompletedTaskDataRefreshStarted: handleCompletedTaskDataRefreshStarted,
+    onCompletedTaskDataRefreshed: handleCompletedTaskDataRefreshed,
   });
 
-  const watchlistState = useWatchlist();
+  useEffect(() => {
+    if (isLoadingHistory) {
+      historyLoadStartedRef.current = true;
+      return;
+    }
+    if (historyLoadStartedRef.current || historyItems.length > 0) {
+      setIsHistoryInitialLoadSettled(true);
+    }
+  }, [historyItems.length, isLoadingHistory]);
+
+  useEffect(() => {
+    if (isLoadingStockBar) {
+      stockBarLoadStartedRef.current = true;
+      return;
+    }
+    if (stockBarLoadStartedRef.current || stockBarItems.length > 0) {
+      setIsStockBarInitialLoadSettled(true);
+    }
+  }, [isLoadingStockBar, stockBarItems.length]);
+
+  const watchlistState = useWatchlist(getWatchlistCodeKey);
+  const refreshWatchlist = watchlistState.refresh;
+  const watchlistCodesByNormalized = useMemo(() => {
+    const codesByNormalized = new Map<string, string>();
+    for (const code of watchlistState.watchlistCodes) {
+      const key = getWatchlistCodeKey(code);
+      if (!key || key === 'MARKET' || codesByNormalized.has(key)) {
+        continue;
+      }
+      codesByNormalized.set(key, code);
+    }
+    return Array.from(codesByNormalized.entries());
+  }, [getWatchlistCodeKey, watchlistState.watchlistCodes]);
+
+  const stockBarItemByCode = useMemo(() => {
+    const itemsByCode = new Map<string, StockBarItem>();
+    for (const item of stockBarItems) {
+      if (item.stockCode === 'MARKET') {
+        continue;
+      }
+      const key = getStockCodeKey(item.stockCode, item.assetType);
+      if (key) {
+        itemsByCode.set(key, item);
+      }
+    }
+    return itemsByCode;
+  }, [stockBarItems]);
+
+  // Watchlist identity resolution must never run while the stock index registry
+  // is still loading: a raw index string (`sh000016`) would transiently fall
+  // into the stock bucket and cross-link with the same-code stock. The lookup
+  // stays off until the registry is loaded (or an explicit fallback happened),
+  // at which point the existing fail-open semantics apply.
+  const canLookupWatchlistHistory = isStockIndexReady && !isLoadingStockBar && isStockBarInitialLoadSettled;
+
+  const watchlistMissingHistoryEntries = useMemo(
+    () => (
+      canLookupWatchlistHistory
+        ? watchlistCodesByNormalized.filter(([key]) => !stockBarItemByCode.has(key))
+        : []
+    ),
+    [canLookupWatchlistHistory, stockBarItemByCode, watchlistCodesByNormalized],
+  );
+
+  const watchlistMissingHistorySignature = useMemo(
+    () => watchlistMissingHistoryEntries.map(([key]) => key).join('\n'),
+    [watchlistMissingHistoryEntries],
+  );
+
+  useEffect(() => {
+    if (!canLookupWatchlistHistory) {
+      setWatchlistHistoryItemsByCode(new Map());
+      setWatchlistHistoryLookupState({ signature: '', settledKeys: new Set(), failedKeys: new Set() });
+      return undefined;
+    }
+
+    const missingCodes = watchlistMissingHistoryEntries.map(([, code]) => code);
+    const missingKeys = watchlistMissingHistoryEntries.map(([key]) => key);
+    const currentSignature = watchlistMissingHistorySignature;
+
+    if (missingCodes.length === 0) {
+      setWatchlistHistoryItemsByCode(new Map());
+      setWatchlistHistoryLookupState({ signature: '', settledKeys: new Set(), failedKeys: new Set() });
+      return;
+    }
+
+    let isCanceled = false;
+    const abortController = new AbortController();
+    setWatchlistHistoryLookupState({ signature: currentSignature, settledKeys: new Set(), failedKeys: new Set() });
+    void (async () => {
+      try {
+        const results = await lookupWatchlistHistory(
+          missingCodes,
+          () => isCanceled,
+          abortController.signal,
+        );
+
+        if (isCanceled) {
+          return;
+        }
+
+        const next = new Map<string, StockBarItem>();
+        const failedKeys = new Set<string>();
+        for (const entry of results) {
+          const key = getWatchlistCodeKey(entry.code);
+          if (!key) {
+            continue;
+          }
+          if (entry.failed) {
+            failedKeys.add(key);
+            continue;
+          }
+          if (entry.item) {
+            next.set(key, toStockBarItemFromHistoryItem(entry.item));
+          }
+        }
+        setWatchlistHistoryItemsByCode(next);
+        setWatchlistHistoryLookupState({
+          signature: currentSignature,
+          settledKeys: new Set(missingKeys),
+          failedKeys,
+        });
+      } catch {
+        if (!isCanceled) {
+          setWatchlistHistoryItemsByCode(new Map());
+          setWatchlistHistoryLookupState({
+            signature: currentSignature,
+            settledKeys: new Set(missingKeys),
+            failedKeys: new Set(missingKeys),
+          });
+        }
+      }
+    })();
+
+    return () => {
+      isCanceled = true;
+      abortController.abort();
+    };
+  }, [canLookupWatchlistHistory, getWatchlistCodeKey, watchlistHistoryRetryVersion, watchlistMissingHistoryEntries, watchlistMissingHistorySignature]);
 
   const clearMarketReviewState = useCallback(() => {
     stopMarketReviewPolling();
@@ -383,59 +864,225 @@ const HomePage: React.FC = () => {
   }, [stopMarketReviewPolling]);
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
+    cancelPendingDeepLink();
+    setSamplePreviewOpen(false);
     clearMarketReviewState();
     void selectHistoryItem(recordId);
     setSidebarOpen(false);
-  }, [clearMarketReviewState, selectHistoryItem]);
+  }, [cancelPendingDeepLink, clearMarketReviewState, selectHistoryItem]);
 
-  const [isDeletingStock, setIsDeletingStock] = useState(false);
-  const handleDeleteStock = useCallback(async (stockCode: string) => {
-    if (isDeletingStock) return;
-    setIsDeletingStock(true);
-    try {
-      await historyApi.deleteByCode(stockCode);
-      await refreshStockBar();
-      await refreshHistory(true);
-      if (stockCode === 'MARKET') {
-        await refreshMarketReviewHistory(false);
-      }
-    } catch {
-      // error silently ignored
-    } finally {
-      setIsDeletingStock(false);
-    }
-  }, [isDeletingStock, refreshMarketReviewHistory, refreshStockBar, refreshHistory]);
+  const handleRefreshWatchlist = useCallback(async () => {
+    await Promise.all([
+      refreshWatchlist(),
+      refreshStockBar(),
+    ]);
+    setWatchlistHistoryRetryVersion((version) => version + 1);
+  }, [refreshStockBar, refreshWatchlist]);
+
+  // issue #1661（维护者 spec 2）：按日回看为只读视图，「删除该股票全部历史」
+  // 的批量删除入口不再挂在历史区列表上（后端 deleteByCode API 保持向后兼容）。
 
   const handleSubmitAnalysis = useCallback(
     (
       stockCode?: string,
       stockName?: string,
       selectionSource?: 'manual' | 'autocomplete' | 'import' | 'image',
+      analysisSkills?: string[],
+      originalQueryOverride?: string,
     ) => {
+      cancelPendingDeepLink();
+      setSamplePreviewOpen(false);
       void submitAnalysis({
         stockCode,
         stockName,
-        originalQuery: query,
+        originalQuery: originalQueryOverride ?? (query.trim() ? query : (stockCode ?? '')),
         selectionSource: selectionSource ?? 'manual',
-        skills: selectedAnalysisSkills,
+        skills: analysisSkills ?? selectedAnalysisSkills,
       });
     },
-    [query, selectedAnalysisSkills, submitAnalysis],
+    [cancelPendingDeepLink, query, selectedAnalysisSkills, submitAnalysis],
   );
 
   useEffect(() => {
     const state = location.state as StockAnalysisNavigationState | null;
-    const stockCode = typeof state?.stockCode === 'string' ? state.stockCode.trim() : '';
+    const stateCode = typeof state?.stockCode === 'string' ? state.stockCode.trim() : '';
+    const queryCode = !stateCode ? (new URLSearchParams(location.search).get('stock') || '').trim() : '';
+    const stockCode = stateCode || queryCode;
     if (!stockCode) {
+      lastHandledNavigationKeyRef.current = null;
       return;
     }
+    const navKey = `${location.key}:${location.pathname}:${location.search}:${stateCode}:${Boolean(state?.autoAnalyze)}`;
+    if (lastHandledNavigationKeyRef.current === navKey) {
+      return;
+    }
+    lastHandledNavigationKeyRef.current = navKey;
     const stockName = typeof state?.stockName === 'string' ? state.stockName.trim() : '';
     setQuery(stockCode);
     navigate(location.pathname, { replace: true, state: null });
     if (state?.autoAnalyze) {
-      handleSubmitAnalysis(stockCode, stockName || undefined, 'import');
+      cancelPendingDeepLink();
+      handleSubmitAnalysis(stockCode, stockName || undefined, 'import', state.skills);
+      return;
     }
-  }, [handleSubmitAnalysis, location.pathname, location.state, navigate, setQuery]);
+    const token = ++deepLinkRequestSeqRef.current;
+    setPendingDeepLink({ code: stockCode, token });
+  }, [cancelPendingDeepLink, handleSubmitAnalysis, location.key, location.pathname, location.search, location.state, navigate, setQuery]);
+
+  useEffect(() => {
+    if (
+      !pendingDeepLink
+      || !isStockIndexReady
+      || !isHistoryInitialLoadSettled
+      || !isStockBarInitialLoadSettled
+      || isLoadingHistory
+      || isLoadingStockBar
+    ) {
+      return undefined;
+    }
+
+    const rawCode = pendingDeepLink.code.trim();
+    const requestToken = pendingDeepLink.token;
+    if (!rawCode || rawCode.toUpperCase() === 'MARKET') {
+      setPendingDeepLink(null);
+      return undefined;
+    }
+
+    const foldedRawCode = rawCode.toLowerCase();
+    const isFallbackExchangeQualified = isStockIndexFallback && FALLBACK_EXCHANGE_QUALIFIED_CODE_RE.test(rawCode);
+    const isFallbackIndexOnly = isStockIndexFallback && FALLBACK_INDEX_ONLY_CODE_RE.test(rawCode);
+    const identity = isFallbackExchangeQualified ? null : getWatchlistCodeIdentity(rawCode);
+    const targetKey = identity?.key ?? '';
+    if (!isFallbackExchangeQualified && (!targetKey || targetKey === 'MARKET')) {
+      setPendingDeepLink(null);
+      return undefined;
+    }
+
+    const matchesDeepLinkRecord = (
+      item: { stockCode: string; reportType?: string | null; assetType?: AssetAwareAssetType | null },
+      allowSingleBackendMatch = false,
+    ): boolean => {
+      if (item.stockCode === 'MARKET' || item.reportType === 'market_review') {
+        return false;
+      }
+      if (isFallbackIndexOnly) {
+        if (item.assetType !== 'index') {
+          return false;
+        }
+        return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+      }
+      if (isFallbackExchangeQualified) {
+        if (item.assetType === 'index') {
+          return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+        }
+        if (allowSingleBackendMatch) {
+          return getStockCodeKey(item.stockCode, item.assetType) === getStockCodeKey(rawCode, 'stock');
+        }
+        return false;
+      }
+      return getStockCodeKey(item.stockCode, item.assetType) === targetKey;
+    };
+
+    const applyResolvedDeepLink = (recordId: number | undefined) => {
+      if (requestToken !== deepLinkRequestSeqRef.current) {
+        return;
+      }
+      setPendingDeepLink(null);
+      if (recordId === undefined) {
+        return;
+      }
+      setSamplePreviewOpen(false);
+      clearMarketReviewState();
+      if (selectedReportIdRef.current === recordId) {
+        cancelPendingReportSelection();
+      } else {
+        void selectHistoryItem(recordId);
+      }
+    };
+
+    let localMatchedId: number | undefined;
+    if (isFallbackExchangeQualified) {
+      for (const item of stockBarItems) {
+        if (matchesDeepLinkRecord(item)) {
+          if (localMatchedId === undefined || item.id > localMatchedId) {
+            localMatchedId = item.id;
+          }
+        }
+      }
+    } else {
+      const stockBarMatch = stockBarItemByCode.get(targetKey);
+      if (stockBarMatch && stockBarMatch.reportType !== 'market_review') {
+        localMatchedId = stockBarMatch.id;
+      }
+    }
+    for (const item of historyItems) {
+      if (!matchesDeepLinkRecord(item)) {
+        continue;
+      }
+      if (localMatchedId === undefined || item.id > localMatchedId) {
+        localMatchedId = item.id;
+      }
+    }
+
+    if (localMatchedId !== undefined && !stockBarRefreshFailed) {
+      applyResolvedDeepLink(localMatchedId);
+      return undefined;
+    }
+
+    let isCanceled = false;
+    const abortController = new AbortController();
+    const lookupCode = identity?.assetType === 'index' ? identity.key : rawCode;
+    void (async () => {
+      try {
+        const response = await historyApi.getList(
+          { stockCode: lookupCode, limit: 1 },
+          { signal: abortController.signal },
+        );
+        if (isCanceled || requestToken !== deepLinkRequestSeqRef.current) {
+          return;
+        }
+        const singleReturnedItem = response.items.length === 1;
+        let remoteMatchedId: number | undefined;
+        for (const item of response.items) {
+          if (!matchesDeepLinkRecord(item, singleReturnedItem)) {
+            continue;
+          }
+          if (remoteMatchedId === undefined || item.id > remoteMatchedId) {
+            remoteMatchedId = item.id;
+          }
+        }
+        const resolvedId = localMatchedId !== undefined && remoteMatchedId !== undefined
+          ? Math.max(localMatchedId, remoteMatchedId)
+          : (remoteMatchedId ?? localMatchedId);
+        applyResolvedDeepLink(resolvedId);
+      } catch {
+        if (!isCanceled && requestToken === deepLinkRequestSeqRef.current) {
+          applyResolvedDeepLink(localMatchedId);
+        }
+      }
+    })();
+
+    return () => {
+      isCanceled = true;
+      abortController.abort();
+    };
+  }, [
+    cancelPendingReportSelection,
+    clearMarketReviewState,
+    getWatchlistCodeIdentity,
+    historyItems,
+    isHistoryInitialLoadSettled,
+    isLoadingHistory,
+    isLoadingStockBar,
+    isStockBarInitialLoadSettled,
+    isStockIndexFallback,
+    isStockIndexReady,
+    pendingDeepLink,
+    selectHistoryItem,
+    stockBarItemByCode,
+    stockBarItems,
+    stockBarRefreshFailed,
+  ]);
 
   const handleAskFollowUp = useCallback(() => {
     if (selectedReport?.meta.id === undefined || selectedReport.meta.reportType === 'market_review') {
@@ -453,6 +1100,7 @@ const HomePage: React.FC = () => {
       return;
     }
 
+    cancelPendingDeepLink();
     void submitAnalysis({
       stockCode: selectedReport.meta.stockCode,
       stockName: selectedReport.meta.stockName,
@@ -461,7 +1109,7 @@ const HomePage: React.FC = () => {
       forceRefresh: true,
       skills: selectedAnalysisSkills,
     });
-  }, [selectedAnalysisSkills, selectedReport, submitAnalysis]);
+  }, [cancelPendingDeepLink, selectedAnalysisSkills, selectedReport, submitAnalysis]);
 
   const openTaskRunFlow = useCallback((task: TaskInfo) => {
     const stock = task.stockName || task.stockCode || task.taskId;
@@ -489,39 +1137,107 @@ const HomePage: React.FC = () => {
   const pollMarketReviewStatus = useCallback(
     async (taskId: string) => {
       stopMarketReviewPolling();
+      const pollSessionId = marketReviewPollSessionRef.current;
+      marketReviewPollSeqRef.current = 0;
+      marketReviewAppliedSeqRef.current = 0;
+      marketReviewMaxProgressRef.current = null;
 
       const maxAttempts = 120;
       const intervalMs = 2000;
       let attempts = 0;
+      let inFlightRequests = 0;
+      let attemptLimitReached = false;
+
+      const isActivePollSession = () => pollSessionId === marketReviewPollSessionRef.current;
 
       const poll = async (): Promise<boolean> => {
+        if (!isActivePollSession()) {
+          return false;
+        }
+
         if (attempts >= maxAttempts) {
+          attemptLimitReached = true;
+          if (inFlightRequests > 0) {
+            return true;
+          }
           stopMarketReviewPolling();
           setMarketReviewReport(null);
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewTimeout'),
-            message: t('home.marketReviewTimeoutMessage'),
+            title: translateRef.current('home.marketReviewTimeout'),
+            message: translateRef.current('home.marketReviewTimeoutMessage'),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
         }
 
         attempts += 1;
-
+        inFlightRequests += 1;
+        const pollSeq = ++marketReviewPollSeqRef.current;
         try {
           const status = await analysisApi.getStatus(taskId);
+          inFlightRequests -= 1;
+          if (!isActivePollSession()) {
+            return false;
+          }
+          const translate = translateRef.current;
+
           if (status.status === 'pending' || status.status === 'processing') {
+            const responseProgress = typeof status.progress === 'number' && Number.isFinite(status.progress)
+              ? status.progress
+              : null;
+            const maxProgress = marketReviewMaxProgressRef.current;
+            if (
+              pollSeq < marketReviewAppliedSeqRef.current
+              || (responseProgress !== null && maxProgress !== null && responseProgress < maxProgress)
+            ) {
+              return true;
+            }
+
+            marketReviewAppliedSeqRef.current = pollSeq;
+            if (responseProgress !== null) {
+              marketReviewMaxProgressRef.current = maxProgress === null
+                ? responseProgress
+                : Math.max(maxProgress, responseProgress);
+            }
+
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
-            const progress = typeof status.progress === 'number'
-              ? `${status.progress}%`
-              : t('home.progressActive');
+            const progress = responseProgress !== null
+              ? `${responseProgress}%`
+              : translate('home.progressActive');
+            const stageMessage = localizeMarketReviewStageMessage(
+              status.message,
+              uiLanguageRef.current,
+            );
+            let noticeMessage: string;
+            if (status.region && stageMessage) {
+              noticeMessage = translate('home.taskStatusWithRegionAndMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+                region: status.region,
+              });
+            } else if (status.region) {
+              noticeMessage = translate('home.taskStatusWithRegion', {
+                status: status.status,
+                progress,
+                region: status.region,
+              });
+            } else if (stageMessage) {
+              noticeMessage = translate('home.taskStatusWithMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+              });
+            } else {
+              noticeMessage = translate('home.taskStatus', { status: status.status, progress });
+            }
             setMarketReviewNotice({
               variant: 'warning',
-              title: t('home.marketReviewInProgress'),
-              message: t('home.taskStatus', { status: status.status, progress }),
+              title: translate('home.marketReviewInProgress'),
+              message: noticeMessage,
             });
             return true;
           }
@@ -535,8 +1251,8 @@ const HomePage: React.FC = () => {
             setMarketReviewPayload(status.marketReviewPayload ?? null);
             setMarketReviewNotice({
               variant: 'success',
-              title: t('home.marketReviewCompleted'),
-              message: marketReviewText ? t('home.marketReviewCompletedWithReport') : t('home.marketReviewCompletedWithoutReport'),
+              title: translate('home.marketReviewCompleted'),
+              message: marketReviewText ? translate('home.marketReviewCompletedWithReport') : translate('home.marketReviewCompletedWithoutReport'),
             });
             setMarketReviewError(null);
             await refreshMarketReviewHistory(true);
@@ -554,7 +1270,7 @@ const HomePage: React.FC = () => {
                   status: 500,
                   data: {
                     error: 'market_review_failed',
-                    message: status.error || t('home.marketReviewFailed'),
+                    message: status.error || translate('home.marketReviewFailed'),
                   },
                 },
               }),
@@ -569,14 +1285,18 @@ const HomePage: React.FC = () => {
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewUnknownStatus'),
-            message: t('home.unknownTaskStatus', { status: status.status }),
+            title: translate('home.marketReviewUnknownStatus'),
+            message: translate('home.unknownTaskStatus', { status: status.status }),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
         } catch (err: unknown) {
+          inFlightRequests -= 1;
+          if (!isActivePollSession()) {
+            return false;
+          }
           const parsed = getParsedApiError(err);
-          if (attempts >= maxAttempts) {
+          if (attemptLimitReached && inFlightRequests === 0) {
             stopMarketReviewPolling();
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
@@ -587,36 +1307,49 @@ const HomePage: React.FC = () => {
           }
           return true;
         }
-
-        return true;
       };
 
       if (await poll()) {
+        if (!isActivePollSession()) {
+          return;
+        }
         marketReviewPollTimer.current = window.setInterval(() => {
+          if (!isActivePollSession()) {
+            return;
+          }
           void poll().then((shouldContinue) => {
-            if (!shouldContinue) {
+            if (!shouldContinue && isActivePollSession()) {
               stopMarketReviewPolling();
             }
           });
         }, intervalMs);
       }
     },
-    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling, t],
+    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling],
   );
 
   const handleTriggerMarketReview = useCallback(async () => {
+    cancelPendingDeepLink();
+    setSamplePreviewOpen(false);
     setIsSubmittingMarketReview(true);
-    setMarketReviewNotice(null);
     setMarketReviewError(null);
-    setMarketReviewReport(null);
-    setMarketReviewPayload(null);
     scrollMarketReviewFeedbackIntoView();
     try {
-      const result = await analysisApi.triggerMarketReview({ sendNotification: notify });
+      const result = await analysisApi.triggerMarketReview({
+        sendNotification: notify,
+        regions: marketReviewRegionOverride,
+      });
+      stopMarketReviewPolling();
+      setMarketReviewNotice(null);
+      setMarketReviewReport(null);
+      setMarketReviewPayload(null);
       setMarketReviewNotice({
         variant: 'success',
-        title: t('home.marketReviewSubmitted'),
-        message: result.message,
+        title: translateRef.current('home.marketReviewSubmitted'),
+        message: translateRef.current('home.marketReviewSubmittedWithRegion', {
+          message: localizeMarketReviewStageMessage(result.message, uiLanguageRef.current),
+          region: result.region,
+        }),
       });
       scrollMarketReviewFeedbackIntoView();
 
@@ -625,66 +1358,422 @@ const HomePage: React.FC = () => {
       }
     } catch (err: unknown) {
       setMarketReviewError(getParsedApiError(err));
-      setMarketReviewNotice(null);
       scrollMarketReviewFeedbackIntoView();
     } finally {
       setIsSubmittingMarketReview(false);
     }
-  }, [notify, pollMarketReviewStatus, scrollMarketReviewFeedbackIntoView, t]);
+  }, [
+    cancelPendingDeepLink,
+    marketReviewRegionOverride,
+    notify,
+    pollMarketReviewStatus,
+    scrollMarketReviewFeedbackIntoView,
+    stopMarketReviewPolling,
+  ]);
 
-  const mergedStockBarItems = useMemo<StockBarItem[]>(() => {
-    const latestMarketReview = marketReviewHistoryItems[0];
-    const stockItems = stockBarItems.filter((item) => item.stockCode !== 'MARKET');
-    if (!latestMarketReview) {
-      return stockItems;
+  const todayDateKey = getTodayInShanghai();
+  useEffect(() => {
+    if (sidebarWorkspaceTab !== 'today') {
+      return undefined;
     }
 
-    const marketReviewItem: StockBarItem = {
-      id: latestMarketReview.id,
-      stockCode: 'MARKET',
-      stockName: latestMarketReview.stockName || t('home.marketReview'),
-      reportType: 'market_review',
-      sentimentScore: latestMarketReview.sentimentScore,
-      operationAdvice: latestMarketReview.operationAdvice,
-      analysisCount: Math.max(marketReviewHistoryItems.length, 1),
-      lastAnalysisTime: latestMarketReview.createdAt,
-      modelUsed: latestMarketReview.modelUsed,
-      marketPhaseSummary: latestMarketReview.marketPhaseSummary,
+    let active = true;
+    setIsLoadingTodayAnalysisItems(true);
+    setTodayAnalysisLoadFailed(false);
+    void getTodayAnalysisItems(todayDateKey)
+      .then((items) => {
+        if (active) {
+          setTodayHistoryItems(items);
+          setTodayAnalysisLoadFailed(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setTodayHistoryItems([]);
+          setTodayAnalysisLoadFailed(true);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoadingTodayAnalysisItems(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [sidebarWorkspaceTab, todayAnalysisRefreshVersion, todayDateKey]);
+
+  const activeTaskByCode = useMemo(() => {
+    const tasksByCode = new Map<string, TaskInfo>();
+    for (const task of activeTasks) {
+      if (!['pending', 'processing', 'cancel_requested'].includes(task.status)) {
+        continue;
+      }
+      if (task.reportType === 'market_review') {
+        continue;
+      }
+      const key = getStockCodeKey(task.stockCode, task.assetType);
+      if (key) {
+        tasksByCode.set(key, task);
+      }
+    }
+    return tasksByCode;
+  }, [activeTasks]);
+
+  const watchlistRows = useMemo<HomeWatchlistRow[]>(() => (
+    watchlistState.watchlistCodes.map((code) => {
+      const identity = getWatchlistCodeIdentity(code);
+      const key = identity.key;
+      const latestItemCandidate = key
+        ? stockBarItemByCode.get(key) ?? watchlistHistoryItemsByCode.get(key)
+        : undefined;
+      const isMissingFromStockBar = Boolean(key && !stockBarItemByCode.has(key));
+      const hasPendingHistoryLookup = Boolean(
+        isMissingFromStockBar
+        && (
+          !canLookupWatchlistHistory
+          ||
+          watchlistHistoryLookupState.signature !== watchlistMissingHistorySignature
+          || !watchlistHistoryLookupState.settledKeys.has(key)
+        ),
+      );
+      const hasFailedHistoryLookup = Boolean(
+        isMissingFromStockBar
+        && canLookupWatchlistHistory
+        && watchlistHistoryLookupState.signature === watchlistMissingHistorySignature
+        && watchlistHistoryLookupState.failedKeys.has(key)
+      );
+      const isTodayStatusLoading = Boolean(
+        isLoadingStockBar
+        || hasPendingHistoryLookup
+        || (key && completedTaskRefreshPendingCounts.has(key))
+      );
+      const isTodayStatusUnknown = Boolean(
+        hasFailedHistoryLookup
+        || (stockBarRefreshFailed && !hasPendingHistoryLookup)
+      );
+      const latestItem = isTodayStatusLoading || isTodayStatusUnknown
+        ? undefined
+        : latestItemCandidate;
+      return {
+        code,
+        assetType: identity.assetType,
+        // Registry-derived canonical identity: lets the workspace match a
+        // canonical selected report against an alias-form raw watchlist row
+        // (e.g. `000016.SH` -> identityKey `sh000016`) without re-parsing.
+        identityKey: identity.key,
+        latestItem,
+        analyzedToday: !isTodayStatusLoading && !isTodayStatusUnknown && getShanghaiDateKey(latestItem?.lastAnalysisTime) === todayDateKey,
+        isTodayStatusLoading,
+        isTodayStatusUnknown,
+        activeTask: key ? activeTaskByCode.get(key) : undefined,
+      };
+    })
+  ), [
+    activeTaskByCode,
+    canLookupWatchlistHistory,
+    completedTaskRefreshPendingCounts,
+    isLoadingStockBar,
+    stockBarRefreshFailed,
+    getWatchlistCodeIdentity,
+    stockBarItemByCode,
+    todayDateKey,
+    watchlistHistoryItemsByCode,
+    watchlistHistoryLookupState,
+    watchlistMissingHistorySignature,
+    watchlistState.watchlistCodes,
+  ]);
+
+  const watchlistAnalyzedTodayCount = useMemo(
+    () => watchlistRows.filter((row) => row.analyzedToday).length,
+    [watchlistRows],
+  );
+
+  const pendingWatchlistCodes = useMemo(
+    () => watchlistRows
+      .filter(isWatchlistRowPendingAnalysis)
+      .map((row) => row.code),
+    [watchlistRows],
+  );
+
+  const watchlistTodayStatusBlocked = useMemo(
+    () => watchlistRows.some((row) => row.isTodayStatusLoading || row.isTodayStatusUnknown),
+    [watchlistRows],
+  );
+
+  const todayAnalysisItems = useMemo(() => {
+    const itemsById = new Map<number, StockBarItem>();
+    const addItem = (item: StockBarItem) => {
+      if (item.stockCode === 'MARKET' || item.reportType === 'market_review') {
+        return;
+      }
+      if (getShanghaiDateKey(item.lastAnalysisTime) !== todayDateKey) {
+        return;
+      }
+      itemsById.set(item.id, item);
     };
 
-    return [marketReviewItem, ...stockItems].sort((left, right) => {
-      const leftTime = left.lastAnalysisTime ? Date.parse(left.lastAnalysisTime) : 0;
-      const rightTime = right.lastAnalysisTime ? Date.parse(right.lastAnalysisTime) : 0;
-      return rightTime - leftTime;
+    for (const item of todayHistoryItems) {
+      addItem(item);
+    }
+
+    return Array.from(itemsById.values())
+      .sort((left, right) => {
+        const leftScore = typeof left.sentimentScore === 'number' ? left.sentimentScore : -1;
+        const rightScore = typeof right.sentimentScore === 'number' ? right.sentimentScore : -1;
+        if (rightScore !== leftScore) {
+          return rightScore - leftScore;
+        }
+        const leftTime = getShanghaiTimeValue(left.lastAnalysisTime);
+        const rightTime = getShanghaiTimeValue(right.lastAnalysisTime);
+        return rightTime - leftTime;
+      });
+  }, [todayDateKey, todayHistoryItems]);
+
+  const handleAnalyzeWatchlist = useCallback(async (mode: WatchlistAnalyzeMode) => {
+    // The workspace button is disabled while the registry loads, but keep this
+    // guard at the action boundary so no alternate caller can dedupe an index
+    // alias with a same-code stock using the temporary fail-open key.
+    if (!isStockIndexReady) {
+      return;
+    }
+    if (mode === 'pending' && watchlistTodayStatusBlocked) {
+      setBatchAnalyzeStatus({
+        variant: 'warning',
+        message: t('watchlist.pendingStatusUnavailable'),
+      });
+      return;
+    }
+
+    const sourceCodes = mode === 'pending' ? pendingWatchlistCodes : watchlistState.watchlistCodes;
+    const seen = new Set<string>();
+    const targetCodes = sourceCodes.filter((code) => {
+      const key = getWatchlistCodeKey(code);
+      if (!key || seen.has(key)) {
+        return false;
+      }
+      seen.add(key);
+      return true;
     });
-  }, [marketReviewHistoryItems, stockBarItems, t]);
+
+    if (targetCodes.length === 0) {
+      setBatchAnalyzeStatus({
+        variant: 'warning',
+        message: mode === 'pending' ? t('watchlist.noPendingAnalyze') : t('watchlist.noStocksAnalyze'),
+      });
+      return;
+    }
+
+    setIsBatchAnalyzingWatchlist(true);
+    setBatchAnalyzeStatus(null);
+    let acceptedCount = 0;
+    let duplicateCount = 0;
+    let rejectedCount = 0;
+    let rejectedReasons: string[] = [];
+    let confirmedCodeCount = 0;
+    let submissionError: ParsedApiError | null = null;
+    try {
+      for (const chunk of chunkStockCodes(targetCodes)) {
+        try {
+          const result = await analysisApi.analyzeAsync({
+            stockCodes: chunk,
+            reportType: 'detailed',
+            notify,
+            skills: selectedAnalysisSkills,
+          });
+          const counts = countBatchAccepted(result);
+          acceptedCount += counts.accepted;
+          duplicateCount += counts.duplicates;
+          rejectedCount += counts.rejected;
+          if (counts.rejected > 0 && 'rejected' in result && result.rejected) {
+            rejectedReasons = rejectedReasons.concat(
+              result.rejected.map((entry) => `${entry.stockCode}: ${entry.message}`),
+            );
+          }
+          // accepted + duplicates + rejected is the server's full disposition of
+          // this chunk. Rejected entries are an explicit server response (not a
+          // short/partial response), so they count toward "confirmed" and must
+          // not be mistaken for an incomplete response that halts later chunks.
+          const confirmedInChunk = counts.accepted + counts.duplicates + counts.rejected;
+          confirmedCodeCount += Math.min(confirmedInChunk, chunk.length);
+          if (confirmedInChunk !== chunk.length) {
+            submissionError = getParsedApiError(new Error(t('watchlist.batchIncompleteResponse', {
+              confirmed: confirmedInChunk,
+              requested: chunk.length,
+            })));
+            break;
+          }
+        } catch (error: unknown) {
+          if (error instanceof DuplicateTaskError && chunk.length === 1) {
+            duplicateCount += 1;
+            confirmedCodeCount += 1;
+            continue;
+          }
+          submissionError = getParsedApiError(error);
+          break;
+        }
+      }
+
+      // Reconcile even after a failed request: a timeout or disconnect may occur
+      // after the server has accepted tasks, and earlier chunks may be running.
+      await refreshActiveTasks();
+      setSidebarWorkspaceTab('watchlist');
+
+      if (submissionError) {
+        if (acceptedCount > 0 || duplicateCount > 0 || rejectedCount > 0) {
+          const partialKey = rejectedCount > 0
+            ? 'watchlist.batchPartiallySubmittedWithRejected'
+            : 'watchlist.batchPartiallySubmitted';
+          setBatchAnalyzeStatus({
+            variant: 'warning',
+            message: t(partialKey, {
+              accepted: acceptedCount,
+              duplicates: duplicateCount,
+              rejected: rejectedCount,
+              unconfirmed: targetCodes.length - confirmedCodeCount,
+              error: submissionError.message || t('watchlist.batchFailed'),
+            }),
+          });
+        } else {
+          setBatchAnalyzeStatus({
+            variant: 'danger',
+            message: submissionError.message || t('watchlist.batchFailed'),
+          });
+        }
+        return;
+      }
+
+      if (rejectedCount > 0) {
+        setBatchAnalyzeStatus({
+          variant: 'warning',
+          message: t('watchlist.batchSubmittedWithRejected', {
+            accepted: acceptedCount,
+            duplicates: duplicateCount,
+            rejected: rejectedCount,
+            reason: rejectedReasons[0] ?? t('watchlist.batchFailed'),
+          }),
+        });
+        return;
+      }
+
+      setBatchAnalyzeStatus({
+        variant: acceptedCount > 0 ? 'success' : 'warning',
+        message: t('watchlist.batchSubmitted', {
+          accepted: acceptedCount,
+          duplicates: duplicateCount,
+        }),
+      });
+    } catch (error: unknown) {
+      const parsed = getParsedApiError(error);
+      setBatchAnalyzeStatus({
+        variant: 'danger',
+        message: parsed.message || t('watchlist.batchFailed'),
+      });
+    } finally {
+      setIsBatchAnalyzingWatchlist(false);
+    }
+  }, [
+    getWatchlistCodeKey,
+    isStockIndexReady,
+    notify,
+    pendingWatchlistCodes,
+    refreshActiveTasks,
+    selectedAnalysisSkills,
+    t,
+    watchlistTodayStatusBlocked,
+    watchlistState.watchlistCodes,
+  ]);
+
+  // issue #1661（OR-COM-91cc3feb）：旧个股栏把最近一份大盘复盘注入历史区
+  // （MARKET 行），按日列表替换后由日期回看面板固定入口承接，入口不丢。
+  const marketReviewEntry = useMemo(() => {
+    const latestMarketReview = marketReviewHistoryItems[0];
+    if (!latestMarketReview) {
+      return null;
+    }
+    return {
+      id: latestMarketReview.id,
+      name: latestMarketReview.stockName || t('home.marketReview'),
+      createdAt: latestMarketReview.createdAt,
+    };
+  }, [marketReviewHistoryItems, t]);
+
+  // 合并保留（main #2578 × issue #1661）：#2578 的「快捷试用」以旧历史区为空为显示
+  // 条件（原判据 mergedStockBarItems.length === 0）。本分支已用按日回看替换该栏、
+  // mergedStockBarItems 不复存在，这里用同一判据的等价表达：非大盘个股栏为空，
+  // 且没有可进入的大盘复盘。显示条件本身不变。
+  const hasLegacyHistoryEntries = useMemo(
+    () => marketReviewEntry !== null || stockBarItems.some((item) => item.stockCode !== 'MARKET'),
+    [marketReviewEntry, stockBarItems],
+  );
 
   const sidebarContent = useMemo(
     () => (
-      <div className="flex min-h-0 h-full flex-col gap-3 overflow-hidden">
-        <TaskPanel tasks={activeTasks} onOpenRunFlow={openTaskRunFlow} />
-        <StockBar
-          items={mergedStockBarItems}
-          isLoading={isLoadingStockBar}
+      <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+        <TaskPanel
+          tasks={activeTasks}
+          onOpenRunFlow={openTaskRunFlow}
+          collapsed={isTaskPanelCollapsed}
+          onCollapsedChange={handleTaskPanelCollapsedChange}
+        />
+        <HomeStockWorkspace
+          activeTab={sidebarWorkspaceTab}
+          onTabChange={setSidebarWorkspaceTab}
+          watchlistRows={watchlistRows}
+          watchlistLoading={watchlistState.isLoading || !isStockIndexReady}
+          watchlistActioning={watchlistState.isActioning}
+          watchlistMessage={watchlistState.actionMessage}
+          onAddToWatchlist={watchlistState.addToWatchlist}
+          onRemoveFromWatchlist={watchlistState.removeFromWatchlist}
+          onRefreshWatchlist={handleRefreshWatchlist}
+          onAnalyzeWatchlist={handleAnalyzeWatchlist}
+          isBatchAnalyzing={isBatchAnalyzingWatchlist}
+          batchStatus={batchAnalyzeStatus}
+          todayItems={todayAnalysisItems}
+          isLoadingTodayItems={isLoadingTodayAnalysisItems}
+          todayLoadError={todayAnalysisLoadFailed}
+          watchlistAnalyzedTodayCount={watchlistAnalyzedTodayCount}
           selectedStockCode={selectedReport?.meta.stockCode}
+          selectedAssetType={selectedReport?.meta.assetType ?? null}
           selectedRecordId={selectedReport?.meta.id}
-          onItemClick={handleHistoryItemClick}
-          onDeleteStock={handleDeleteStock}
-          isDeleting={isDeletingStock}
-          className="flex-1 overflow-hidden"
+          onHistoryItemClick={handleHistoryItemClick}
+          dailyHistoryDate={dailyHistoryDate}
+          onDailyHistoryDateChange={setDailyHistoryDate}
+          dailyHistoryScrollMemory={dailyHistoryScrollMemory}
+          marketReviewEntry={marketReviewEntry}
+          className="flex-1"
         />
       </div>
     ),
     [
       activeTasks,
-      mergedStockBarItems,
-      isLoadingStockBar,
+      batchAnalyzeStatus,
+      dailyHistoryDate,
+      dailyHistoryScrollMemory,
+      handleAnalyzeWatchlist,
       handleHistoryItemClick,
-      handleDeleteStock,
-      isDeletingStock,
+      handleRefreshWatchlist,
+      handleTaskPanelCollapsedChange,
+      isBatchAnalyzingWatchlist,
+      isLoadingTodayAnalysisItems,
+      isStockIndexReady,
+      isTaskPanelCollapsed,
+      marketReviewEntry,
+      todayAnalysisLoadFailed,
       openTaskRunFlow,
-      selectedReport?.meta.stockCode,
       selectedReport?.meta.id,
+      selectedReport?.meta.assetType,
+      selectedReport?.meta.stockCode,
+      sidebarWorkspaceTab,
+      todayAnalysisItems,
+      watchlistAnalyzedTodayCount,
+      watchlistRows,
+      watchlistState.actionMessage,
+      watchlistState.addToWatchlist,
+      watchlistState.isActioning,
+      watchlistState.isLoading,
+      watchlistState.removeFromWatchlist,
     ],
   );
 
@@ -709,13 +1798,16 @@ const HomePage: React.FC = () => {
               <div className="relative min-w-0 flex-1">
                 <StockAutocomplete
                   value={query}
-                  onChange={setQuery}
+                  onChange={(nextQuery) => {
+                    cancelPendingDeepLink();
+                    setQuery(nextQuery);
+                  }}
                   onSubmit={(stockCode, stockName, selectionSource) => {
                     handleSubmitAnalysis(stockCode, stockName, selectionSource);
                   }}
                   placeholder={t('home.placeholder')}
                   disabled={isAnalyzing}
-                  className={inputError ? 'border-danger/50' : undefined}
+                  className={localizedInputError ? 'border-danger/50' : undefined}
                 />
               </div>
               {analysisSkills.length > 0 ? (
@@ -727,7 +1819,7 @@ const HomePage: React.FC = () => {
                     aria-haspopup="menu"
                     aria-expanded={strategyMenuOpen}
                     aria-controls={strategyMenuOpen ? 'strategy-menu' : undefined}
-                    onClick={() => setStrategyMenuOpen((open) => !open)}
+                    onClick={handleStrategyButtonClick}
                     onKeyDown={handleStrategyButtonKeyDown}
                     disabled={isAnalyzing}
                     className="home-surface-button flex h-10 max-w-[8.5rem] items-center gap-1.5 rounded-xl px-3 text-xs text-foreground disabled:cursor-not-allowed disabled:opacity-60 sm:max-w-[11rem]"
@@ -736,46 +1828,36 @@ const HomePage: React.FC = () => {
                     <span className="truncate">{selectedStrategy?.name || t('home.strategy')}</span>
                   </button>
                   {strategyMenuOpen ? (
-                    <div
-                      id="strategy-menu"
-                      role="menu"
-                      aria-labelledby="strategy-menu-button"
-                      onKeyDown={handleStrategyMenuKeyDown}
-                      className="absolute right-0 top-11 z-[120] max-h-80 w-[min(18rem,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-subtle bg-elevated p-1.5 text-sm text-foreground shadow-2xl"
-                    >
-                      {strategyOptions.map((option, index) => {
-                        const selected = selectedStrategyId === option.id;
-                        return (
-                          <button
-                            key={option.id || 'default'}
-                            ref={(node) => {
-                              strategyItemRefs.current[index] = node;
-                            }}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={selected}
-                            tabIndex={-1}
-                            onClick={() => selectStrategy(option.id)}
-                            className="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                          >
-                            <Check className={`mt-0.5 h-4 w-4 flex-shrink-0 ${selected ? 'opacity-100' : 'opacity-0'}`} aria-hidden="true" />
-                            <span className="min-w-0">
-                              <span className="block font-medium">{option.name}</span>
-                              <span className="mt-0.5 line-clamp-2 block text-xs leading-5 text-muted-text">{option.description}</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <StrategyPickerMenu
+                      options={strategyOptions}
+                      selectedId={selectedStrategyId}
+                      language={uiLanguage}
+                      onSelect={selectStrategy}
+                      onClose={() => closeStrategyMenu(true)}
+                      onTabClose={() => {
+                        setStrategyMenuOpen(false);
+                        setStrategyInitialFocus(null);
+                      }}
+                      initialFocusTarget={strategyInitialFocus}
+                      menuId="strategy-menu"
+                      labelledBy="strategy-menu-button"
+                      className="absolute right-0 top-11 z-[120]"
+                    />
                   ) : null}
                 </div>
               ) : null}
             </div>
-            <div className="flex min-w-0 flex-shrink-0 items-center gap-2.5">
-              <label className="flex h-10 flex-shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-subtle bg-surface/60 px-3 text-xs text-secondary-text select-none transition-colors hover:border-subtle-hover hover:text-foreground">
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <MarketReviewRegionSelector
+                value={marketReviewRegionOverride}
+                disabled={isSubmittingMarketReview}
+                onChange={setMarketReviewRegionOverride}
+              />
+              <label className="flex h-10 flex-shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-subtle bg-surface/60 px-3 text-xs text-secondary-text select-none transition-colors hover:border-subtle-hover hover:text-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50">
                 <input
                   type="checkbox"
                   checked={notify}
+                  disabled={isSubmittingMarketReview}
                   onChange={(e) => setNotify(e.target.checked)}
                   className="h-3.5 w-3.5 rounded border-border accent-primary"
                 />
@@ -815,21 +1897,21 @@ const HomePage: React.FC = () => {
           </div>
         </header>
 
-        {inputError || (duplicateError && duplicateBannerVisible) ? (
+        {localizedInputError || (localizedDuplicateError && duplicateBannerVisible) ? (
           <div className="px-3 pb-2 md:px-4">
-            {inputError ? (
+            {localizedInputError ? (
               <InlineAlert
                 variant="danger"
                 title={t('home.inputInvalid')}
-                message={inputError}
+                message={localizedInputError}
                 className="rounded-xl px-3 py-2 text-xs shadow-none"
               />
             ) : null}
-            {!inputError && duplicateError && duplicateBannerVisible ? (
+            {!localizedInputError && localizedDuplicateError && duplicateBannerVisible ? (
               <InlineAlert
                 variant="warning"
                 title={t('home.duplicateTask')}
-                message={duplicateError}
+                message={localizedDuplicateError}
                 action={(
                   <button
                     type="button"
@@ -1017,7 +2099,7 @@ const HomePage: React.FC = () => {
                     onClose={closeHistoryTrend}
                     onRangeChange={(range) => void setStockHistoryRange(range)}
                     onLoadMore={() => void loadMoreStockHistory()}
-                    onSelectRecord={(recordId) => void selectHistoryItem(recordId)}
+                    onSelectRecord={handleHistoryItemClick}
                     onRetry={() => void openHistoryTrend()}
                   />
                 ) : (
@@ -1034,11 +2116,43 @@ const HomePage: React.FC = () => {
                   />
                 )}
               </div>
+            ) : !marketReviewReport && showSamplePreview ? (
+              <div className="max-w-4xl space-y-4 pb-8">
+                <InlineAlert
+                  variant="info"
+                  title={t('home.sampleBannerTitle')}
+                  message={t('home.sampleBannerMessage')}
+                  action={(
+                    <div className="flex flex-wrap items-center gap-2">
+                      {setupNeedsAction ? (
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          onClick={() => navigate('/settings')}
+                        >
+                          {t('home.openSettings')}
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setSamplePreviewOpen(false)}
+                      >
+                        {t('home.closeSamplePreview')}
+                      </Button>
+                    </div>
+                  )}
+                  className="rounded-xl px-3 py-2 text-xs shadow-none"
+                />
+                <ReportSummary data={sampleReport} />
+              </div>
             ) : !marketReviewReport ? (
-              <div className="flex h-full items-center justify-center">
+              <div className="flex min-h-full flex-col items-center justify-center gap-6 py-6">
                 <EmptyState
                   title={t('home.startAnalysisTitle')}
-                  description={t('home.startAnalysisDescription')}
+                  description={setupNeedsAction ? t('home.setupEmptyHint') : t('home.startAnalysisDescription')}
                   className="max-w-xl border-dashed"
                   icon={(
                     <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1046,6 +2160,70 @@ const HomePage: React.FC = () => {
                     </svg>
                   )}
                 />
+                {setupNeedsAction ? (
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="md"
+                      onClick={() => navigate('/settings')}
+                    >
+                      {t('home.openSettings')}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="md"
+                      onClick={() => setSamplePreviewOpen(true)}
+                    >
+                      <FileText className="h-4 w-4" aria-hidden="true" />
+                      {t('home.previewSampleReport')}
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="w-full max-w-2xl space-y-4">
+                    {!hasLegacyHistoryEntries ? (
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <span className="inline-flex items-center gap-1 text-xs text-muted-text">
+                          <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                          {t('home.quickTryLabel')}
+                        </span>
+                        {[
+                          { code: '600519', label: t('home.quickTryMoutai') },
+                          { code: 'hk00700', label: t('home.quickTryTencent') },
+                          { code: 'AAPL', label: t('home.quickTryApple') },
+                          { code: '2330.TW', label: t('home.quickTryTsmc') },
+                        ].map((chip) => (
+                          <button
+                            key={chip.code}
+                            type="button"
+                            aria-label={`${chip.code} ${chip.label}`}
+                            disabled={isAnalyzing}
+                            onClick={() => {
+                              setQuery(chip.code);
+                              handleSubmitAnalysis(chip.code, chip.label, 'manual', undefined, chip.code);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-subtle bg-surface/70 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <span className="num font-mono">{chip.code}</span>
+                            <span className="text-muted-text">{chip.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="flex justify-center">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setSamplePreviewOpen(true)}
+                      >
+                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t('home.previewSampleReport')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </section>
