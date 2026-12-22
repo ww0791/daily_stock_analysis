@@ -90,7 +90,7 @@ CHANNEL_SPECS: Tuple[NotificationChannelSpec, ...] = (
         kind="configured",
         minimal_keys=FEISHU_WEBHOOK_ENV_GROUP,
         alternative_minimal_keys=(FEISHU_APP_BOT_ENV_GROUP,),
-        advanced_keys=("FEISHU_WEBHOOK_SECRET", "FEISHU_WEBHOOK_KEYWORD", "FEISHU_RECEIVE_ID_TYPE", "FEISHU_DOMAIN"),
+        advanced_keys=("FEISHU_WEBHOOK_SECRET", "FEISHU_WEBHOOK_KEYWORD", "FEISHU_RECEIVE_ID_TYPE", "FEISHU_DOMAIN", "FEISHU_SEND_AS_FILE"),
     ),
     NotificationChannelSpec(
         channel=NotificationChannel.DINGTALK.value,
@@ -179,6 +179,23 @@ CHANNEL_SPECS: Tuple[NotificationChannelSpec, ...] = (
         kind="configured",
         minimal_keys=("ASTRBOT_URL",),
         advanced_keys=("ASTRBOT_TOKEN", "WEBHOOK_VERIFY_SSL"),
+    ),
+    NotificationChannelSpec(
+        channel=NotificationChannel.WECOM_AIBOT.value,
+        display_name=ChannelDetector.get_channel_name(NotificationChannel.WECOM_AIBOT),
+        kind="configured",
+        minimal_keys=("WECOM_AIBOT_PUSH_ENABLED", "WECOM_AIBOT_PUSH_CHAT_ID"),
+        advanced_keys=(
+            "WECOM_AIBOT_ENABLED",
+            "WECOM_AIBOT_BOT_ID",
+            "WECOM_AIBOT_SECRET",
+            "WECOM_AIBOT_REPLY_STREAM",
+        ),
+        note=(
+            "Push rides the long-connection client: WECOM_AIBOT_ENABLED=true plus "
+            "BOT_ID/SECRET are also required, and the target session must already "
+            "exist (the user must have messaged the bot before)."
+        ),
     ),
     NotificationChannelSpec(
         channel=NotificationChannel.UNKNOWN.value,

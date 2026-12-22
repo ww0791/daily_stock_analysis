@@ -11,10 +11,6 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.analyzer import AnalysisResult
 from src.services.report_renderer import render
@@ -79,7 +75,52 @@ class TestReportRenderer(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertIn("决策仪表盘", out)
         self.assertIn("贵州茅台", out)
+        self.assertIn("买入", out)
+        self.assertIn("🟢买入:1", out)
+
+    def test_render_markdown_preserves_guardrailed_neutral_action(self) -> None:
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {"one_sentence": "等待确认"},
+                "decision_stability": {"applied": True, "reason": "等待回踩确认"},
+            }
+        )
+
+        out = render("markdown", [r], summary_only=True)
+
+        self.assertIsNotNone(out)
         self.assertIn("持有", out)
+        self.assertIn("🟡观望:1", out)
+
+    def test_render_markdown_uses_explicit_avoid_and_alert_text(self) -> None:
+        avoid = _make_result(
+            code="AVOID",
+            name="Avoid Corp",
+            sentiment_score=90,
+            operation_advice="Buy",
+            report_language="en",
+        )
+        avoid.action = "avoid"
+        avoid.action_label = "Avoid"
+        alert = _make_result(
+            code="ALERT",
+            name="Alert Corp",
+            sentiment_score=85,
+            operation_advice="Buy",
+            report_language="en",
+        )
+        alert.action = "alert"
+        alert.action_label = "Alert"
+
+        out = render("markdown", [avoid, alert], summary_only=True)
+
+        self.assertIsNotNone(out)
+        self.assertIn("🟡 **Avoid Corp(AVOID)**: Avoid | Score 90", out)
+        self.assertIn("🔴 **Alert Corp(ALERT)**: Alert | Score 85", out)
+        self.assertIn("**Avoid Corp(AVOID)**: Avoid | Score 90", out)
+        self.assertIn("**Alert Corp(ALERT)**: Alert | Score 85", out)
+        self.assertNotIn("**Avoid Corp(AVOID)**: Buy", out)
+        self.assertNotIn("**Alert Corp(ALERT)**: Buy", out)
 
     def test_render_markdown_full(self) -> None:
         """Markdown platform renders full report."""
@@ -90,8 +131,8 @@ class TestReportRenderer(unittest.TestCase):
         self.assertIn("作战计划", out)
         self.assertNotIn("盘中决策护栏", out)
 
-    def test_render_markdown_keeps_decision_signal_out_of_summary(self) -> None:
-        """Markdown summary stays compact while full details keep DecisionSignal excerpts."""
+    def test_render_markdown_omits_decision_signal_excerpt(self) -> None:
+        """Markdown reports omit the duplicated DecisionSignal excerpt."""
         r = _with_decision_signal_summary(_make_result())
 
         summary_out = render("markdown", [r], summary_only=True)
@@ -100,12 +141,8 @@ class TestReportRenderer(unittest.TestCase):
 
         full_out = render("markdown", [r], summary_only=False)
         self.assertIsNotNone(full_out)
-        summary_section, detail_section = full_out.split("---", 1)
-        self.assertNotIn("AI 决策信号", summary_section)
-        self.assertIn("AI 决策信号", detail_section)
-        self.assertIn("动作: 卖出", detail_section)
-        self.assertIn("周期: 1d", detail_section)
-        self.assertIn("理由: 技术面走弱", detail_section)
+        self.assertNotIn("AI 决策信号", full_out)
+        self.assertNotIn("理由: 技术面走弱", full_out)
 
     def test_render_markdown_phase_decision_section(self) -> None:
         """Markdown renders phase_decision when present."""
@@ -164,8 +201,8 @@ class TestReportRenderer(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertIn("贵州茅台", out)
 
-    def test_render_wechat_keeps_decision_signal_out_of_summary(self) -> None:
-        """Wechat summary-only stays compact while full details keep DecisionSignal excerpts."""
+    def test_render_wechat_omits_decision_signal_excerpt(self) -> None:
+        """Wechat reports omit the duplicated DecisionSignal excerpt."""
         r = _with_decision_signal_summary(_make_result())
 
         summary_out = render("wechat", [r], summary_only=True)
@@ -174,10 +211,8 @@ class TestReportRenderer(unittest.TestCase):
 
         full_out = render("wechat", [r], summary_only=False)
         self.assertIsNotNone(full_out)
-        self.assertIn("AI 决策信号", full_out)
-        self.assertIn("动作: 卖出", full_out)
-        self.assertIn("周期: 1d", full_out)
-        self.assertIn("理由: 技术面走弱", full_out)
+        self.assertNotIn("AI 决策信号", full_out)
+        self.assertNotIn("理由: 技术面走弱", full_out)
 
     def test_render_brief(self) -> None:
         """Brief platform renders 3-5 sentence summary."""
@@ -343,6 +378,88 @@ class TestReportRenderer(unittest.TestCase):
         self.assertIn("**筹码**: 筹码分布未启用或数据源暂不可用，未纳入筹码判断。", out)
         self.assertEqual(out.count("数据缺失，无法判断"), 0)
 
+    def test_render_markdown_renders_strategy_synthesis_with_localized_labels(self) -> None:
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {"one_sentence": "持有观望"},
+                "strategy_synthesis": {
+                    "final_signal": "buy",
+                    "confidence": 0.8,
+                    "conflict_count": 1,
+                    "conflict_severity": "medium",
+                    "consensus_level": "medium",
+                    "summary_key": "strategy_synthesis.with_conflicts",
+                    "summary_params": {
+                        "opinion_count": 2,
+                        "final_signal": "buy",
+                        "consensus_level": "medium",
+                        "conflict_severity": "medium",
+                        "conflict_count": 1,
+                    },
+                    "supporting_skills": [{"skill_id": "bull_trend", "signal": "buy", "confidence": 0.8}],
+                    "opposing_skills": [{"skill_id": "hot_theme", "signal": "sell", "confidence": 0.75}],
+                    "conflicts": [
+                        {
+                            "conflict_type": "directional_opposition",
+                            "severity": "medium",
+                            "description_key": "strategy_conflict.directional_opposition",
+                            "participants": ["bull_trend", "hot_theme"],
+                        }
+                    ],
+                },
+            }
+        )
+
+        out = render("markdown", [r], summary_only=False)
+
+        self.assertIsNotNone(out)
+        self.assertIn("多策略综合", out)
+        self.assertIn("综合信号: 买入", out)
+        self.assertIn("默认多头趋势/买入/80%", out)
+        self.assertIn("热点题材/卖出/75%", out)
+        self.assertNotIn("bull_trend/买入", out)
+
+    def test_render_templates_handle_legacy_strategy_synthesis_shapes(self) -> None:
+        for platform in ("markdown", "wechat"):
+            for malformed in ("bad-shape", ["bad-shape"], 42, True):
+                result = _make_result(
+                    dashboard={
+                        "core_conclusion": {"one_sentence": "持有观望"},
+                        "intelligence": {},
+                        "battle_plan": {},
+                        "strategy_synthesis": malformed,
+                    }
+                )
+
+                out = render(platform, [result], summary_only=False)
+
+                self.assertIsNotNone(out)
+                self.assertNotIn("多策略综合", out)
+
+            result = _make_result(
+                dashboard={
+                    "core_conclusion": {"one_sentence": "持有观望"},
+                    "intelligence": {},
+                    "battle_plan": {},
+                    "strategy_synthesis": {
+                        "final_signal": "hold",
+                        "consensus_level": "insufficient",
+                        "conflict_severity": "none",
+                        "conflict_count": 0,
+                        "supporting_skills": "bad-shape",
+                        "opposing_skills": ["bad-shape"],
+                        "conflicts": "bad-shape",
+                        "summary_params": {"invalid_opinion_count": "3"},
+                    },
+                }
+            )
+
+            out = render(platform, [result], summary_only=False)
+
+            self.assertIsNotNone(out)
+            self.assertIn("多策略综合", out)
+            self.assertIn("另有 3 个策略解析失败", out)
+
     def test_render_unknown_platform_returns_none(self) -> None:
         """Unknown platform returns None (caller fallback)."""
         r = _make_result()
@@ -354,3 +471,187 @@ class TestReportRenderer(unittest.TestCase):
         out = render("markdown", [], summary_only=True)
         self.assertIsNotNone(out)
         self.assertIn("0", out)
+
+    def test_render_rejects_path_traversal_platform(self) -> None:
+        """Platform names containing path separators or dots return None."""
+        r = _make_result()
+        self.assertIsNone(render("../README", [r]))
+        self.assertIsNone(render("markdown/../../etc", [r]))
+        self.assertIsNone(render("", [r]))
+
+    def test_render_markdown_preserves_zero_history_score_and_escapes_table_cells(self) -> None:
+        """Numeric 0 is preserved and pipes/newlines inside table cells stay single-line."""
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "等待确认",
+                    "position_advice": {
+                        "no_position": "分批低吸 | 等待放量\n不宜追高",
+                        "has_position": "持有观察",
+                    },
+                },
+                "intelligence": {"risk_alerts": []},
+                "phase_decision": {
+                    "action_window": "盘中 | 尾盘",
+                    "immediate_action": "观望\n等待突破",
+                    "next_check_time": "14:30",
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "理想买入点：10.5 | 10.8\n分批吸纳",
+                        "stop_loss": "10.0",
+                    }
+                },
+            }
+        )
+        r.market_snapshot = {
+            "close": "10.90",
+            "prev_close": "10.90",
+            "open": "10.80",
+            "high": "11.00",
+            "low": "10.75",
+            "pct_chg": 0,
+            "change_amount": 0,
+            "amplitude": "2.29%",
+            "volume": 0,
+            "amount": 0,
+            "price": "10.90",
+            "volume_ratio": 0,
+            "turnover_rate": 0,
+            "source": "ak | em\nv2",
+        }
+        history_rows = [
+            {
+                "created_at": "2026-03-20 09:30:00",
+                "sentiment_score": 0,
+                "action": None,
+                "action_label": "止损 | 减仓\n立即执行",
+                "operation_advice": "卖出",
+                "trend_prediction": "弱势 | 破位",
+            }
+        ]
+
+        out = render(
+            "markdown",
+            [r],
+            summary_only=False,
+            extra_context={"history_by_code": {"600519": history_rows}},
+        )
+
+        self.assertIsNotNone(out)
+        self.assertIn("| 2026-03-20 09:30 | 0 | 止损 \\| 减仓 立即执行 | 弱势 \\| 破位 |", out)
+        self.assertIn("| 🆕 **空仓者** | 分批低吸 \\| 等待放量 不宜追高 |", out)
+        self.assertIn("| 盘中 \\| 尾盘 | 观望 等待突破 | 14:30 |", out)
+        self.assertIn("| 理想买入点 | 10.5 \\| 10.8 分批吸纳 |", out)
+        self.assertIn("| 10.90 | 0 | 0 | ak \\| em v2 |", out)
+
+        table_lines = [line for line in out.splitlines() if line.startswith("|")]
+        self.assertGreaterEqual(len(table_lines), 10)
+        for line in table_lines:
+            self.assertTrue(line.rstrip().endswith("|"), f"Malformed table row: {line!r}")
+
+    def test_render_brief_collapses_multiline_summary(self) -> None:
+        """Brief template keeps each stock entry on one clean line when summary has newlines."""
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {"one_sentence": "第一句判断\n第二句补充"},
+            }
+        )
+
+        out = render("brief", [r])
+
+        self.assertIsNotNone(out)
+        self.assertIn("第一句判断 第二句补充", out)
+        self.assertNotIn("第一句判断\n第二句补充", out)
+
+    def test_explicit_blank_position_advice_does_not_default_to_continue_holding(self) -> None:
+        """Explicit null/blank has_position must render N/A instead of contradicting a Sell signal."""
+        for blank_val in (None, "", "   "):
+            with self.subTest(blank_val=blank_val):
+                r = _make_result(
+                    operation_advice="卖出",
+                    dashboard={
+                        "core_conclusion": {
+                            "one_sentence": "趋势破位建议离场",
+                            "position_advice": {
+                                "no_position": "不追高",
+                                "has_position": blank_val,
+                            },
+                        }
+                    },
+                )
+                out = render("markdown", [r], summary_only=False)
+                self.assertIsNotNone(out)
+                self.assertIn("| 💼 **持仓者** | N/A |", out)
+                self.assertNotIn("继续持有", out)
+
+    def test_preserves_already_escaped_pipes_without_double_escaping(self) -> None:
+        """Existing escaped \\| in cells and sniper values must not become \\\\|."""
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {
+                    "one_sentence": "严格止损",
+                    "position_advice": {
+                        "no_position": "分批 \\| 轻仓",
+                        "has_position": "持仓 \\| 设止损",
+                    },
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "stop_loss": "止损位：100 \\| 跌破即退出",
+                    }
+                },
+            }
+        )
+        out = render("markdown", [r], summary_only=False)
+        self.assertIsNotNone(out)
+        self.assertIn("| 止损位 | 100 \\| 跌破即退出 |", out)
+        self.assertNotIn("100 \\\\| 跌破即退出", out)
+        self.assertIn("| 🆕 **空仓者** | 分批 \\| 轻仓 |", out)
+        self.assertNotIn("分批 \\\\| 轻仓", out)
+
+    def test_rendered_phase_decision_pipe_preserves_feishu_column_mapping(self) -> None:
+        """Escaped pipes in collapsed table cells must not shift Feishu columns or spill into 列4."""
+        from src.formatters import format_feishu_markdown
+
+        r = _make_result(
+            dashboard={
+                "core_conclusion": {"one_sentence": "控制节奏"},
+                "phase_decision": {
+                    "action_window": "盘中\n仅在放量 | 跌破撤单",
+                    "immediate_action": "保持观望",
+                    "next_check_time": "14:30",
+                },
+            }
+        )
+        md = render("markdown", [r], summary_only=False)
+        self.assertIsNotNone(md)
+        feishu = format_feishu_markdown(md)
+        self.assertIn("• 行动窗口：盘中 仅在放量 | 跌破撤单 | 当前动作：保持观望 | 下次检查：14:30", feishu)
+        self.assertNotIn("列4", feishu)
+
+    def test_resolve_templates_dir_prefers_pyinstaller_meipass_bundle(self) -> None:
+        """Frozen PyInstaller runtime (_MEIPASS) resolves bundled templates before repo fallback."""
+        import tempfile
+        from pathlib import Path
+        from src.services.report_renderer import _resolve_templates_dir
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundled_templates = Path(tmpdir) / "templates"
+            bundled_templates.mkdir(parents=True, exist_ok=True)
+            (bundled_templates / "report_markdown.j2").write_text(
+                "FROZEN_BUNDLE:{{ results[0].code }}",
+                encoding="utf-8",
+            )
+            with patch("src.services.report_renderer.get_config", return_value=_make_renderer_config()), \
+                 patch.object(sys, "_MEIPASS", tmpdir, create=True):
+                self.assertEqual(_resolve_templates_dir(), bundled_templates)
+                rendered = render("markdown", [_make_result(code="600519")], summary_only=True)
+                self.assertEqual(rendered, "FROZEN_BUNDLE:600519")
+
+            # Falls back cleanly to repo templates when _MEIPASS lacks templates/
+            with tempfile.TemporaryDirectory() as empty_meipass:
+                with patch("src.services.report_renderer.get_config", return_value=_make_renderer_config()), \
+                     patch.object(sys, "_MEIPASS", empty_meipass, create=True):
+                    resolved = _resolve_templates_dir()
+                    self.assertTrue((resolved / "report_markdown.j2").is_file())
